@@ -1,8 +1,9 @@
 # Usage
 
 `bluetooth-auto-recovery` recovers Bluetooth adapters that have stopped
-responding ("stuck" adapters). It exposes a single coroutine,
-`recover_adapter`.
+responding ("stuck" adapters). It exposes the coroutine `recover_adapter`,
+and `recover_adapter_with_result`, which also reports the adapter's current
+name.
 
 ## Quick start
 
@@ -46,6 +47,27 @@ async def recover_adapter(hci: int, mac: str, gone_silent: bool = False) -> bool
 Returns `True` if the adapter was recovered, `False` otherwise. The call is
 best-effort and does not raise for the expected hardware-failure cases — a
 `False` return means recovery was attempted but did not succeed.
+
+### Finding an adapter that moved
+
+A reset can bring the adapter back under a new HCI name (for example `hci0`
+becomes `hci1`). `recover_adapter_with_result` takes the same parameters and
+returns an `AdapterRecoveryResult`:
+
+- **`recovered`** (`bool`) — the same value `recover_adapter` returns.
+- **`hci_name`** (`str | None`) — the name the adapter was last found under,
+  or `None` if it was never found. It is set even when recovery fails, since
+  the adapter can be present under a new name while recovery reports failure.
+  When `recovered` is `False` the adapter may not be present under this name;
+  if it never came back after a USB reset, this is the name from before it.
+
+```python
+from bluetooth_auto_recovery import recover_adapter_with_result
+
+result = await recover_adapter_with_result(0, "00:11:22:33:44:55")
+if result.hci_name not in (None, "hci0"):
+    print(f"Adapter moved to {result.hci_name}")
+```
 
 ```{note}
 Recovery operations (power cycling, rfkill unblocking, USB reset) typically
