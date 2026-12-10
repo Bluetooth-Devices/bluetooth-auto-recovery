@@ -1,7 +1,9 @@
 name: Dependabot auto-merge
 
 # Squash-merges a Dependabot pull request when CI passes on its head commit.
-# Semver-major bumps are left for a human. Based on aiohttp's workflow.
+# Semver-major bumps of direct dependencies are left for a human. Indirect
+# (lockfile-only) bumps carry no update type and merge whatever their version
+# jump; CI is their only gate. Based on aiohttp's workflow.
 #
 # main has no required status checks, so `gh pr merge --auto` would have
 # nothing to wait for and would merge straight away. Running on CI's
