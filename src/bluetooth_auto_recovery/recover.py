@@ -30,6 +30,7 @@ from btsocket.btmgmt_socket import AF_BLUETOOTH, BTPROTO_HCI
 import pyric.net.wireless.rfkill_h as rfkh
 from usb_devices import BluetoothDevice, NotAUSBDeviceError
 
+from .models import AdapterRecoveryResult
 from .util import asyncio_timeout
 
 if TYPE_CHECKING:
@@ -551,6 +552,13 @@ async def _check_or_unblock_rfkill(adapter: MGMTBluetoothCtl) -> bool:
 
 async def recover_adapter(hci: int, mac: str, gone_silent: bool = False) -> bool:
     """Reset the bluetooth adapter."""
+    return (await recover_adapter_with_result(hci, mac, gone_silent)).recovered
+
+
+async def recover_adapter_with_result(
+    hci: int, mac: str, gone_silent: bool = False
+) -> AdapterRecoveryResult:
+    """Reset the bluetooth adapter and report the name it ended up under."""
     mac = mac.upper()
     hci_name = f"hci{hci}"
     _LOGGER.debug(
@@ -569,7 +577,7 @@ async def recover_adapter(hci: int, mac: str, gone_silent: bool = False) -> bool
             _LOGGER.warning(
                 "Could not find adapter with mac address %s or %s", mac, hci_name
             )
-            return False
+            return AdapterRecoveryResult(False, None)
 
         if adapter.hci_name != hci_name:
             hci_name = adapter.hci_name
@@ -597,7 +605,7 @@ async def recover_adapter(hci: int, mac: str, gone_silent: bool = False) -> bool
                 DBUS_REGISTER_TIME,
             )
             await asyncio.sleep(DBUS_REGISTER_TIME)
-            return True
+            return AdapterRecoveryResult(True, hci_name)
 
         # The adapter has gone silent (or the power cycle failed), so escalate to
         # a USB reset. This may also move the adapter to a new hci number.
@@ -608,16 +616,16 @@ async def recover_adapter(hci: int, mac: str, gone_silent: bool = False) -> bool
             # only be recovered by the power cycle, so fall back to its result
             # rather than reporting a spurious failure.
             if not power_cycle_ok:
-                return False
+                return AdapterRecoveryResult(False, hci_name)
             _LOGGER.debug(
                 "Adapter %s is not a USB device; relying on the successful "
                 "power cycle for recovery",
                 adapter.name,
             )
             await asyncio.sleep(DBUS_REGISTER_TIME)
-            return True
+            return AdapterRecoveryResult(True, hci_name)
         if usb_reset is USBResetOutcome.FAILED:
-            return False
+            return AdapterRecoveryResult(False, hci_name)
 
         # Give Dbus some time to catch up in case
         # the adapter is going to move to a new hci number.
@@ -633,7 +641,9 @@ async def recover_adapter(hci: int, mac: str, gone_silent: bool = False) -> bool
     return await _await_adapter_after_usb_reset(hci_name, mac)
 
 
-async def _await_adapter_after_usb_reset(hci_name: str, mac: str) -> bool:
+async def _await_adapter_after_usb_reset(
+    hci_name: str, mac: str
+) -> AdapterRecoveryResult:
     """Wait for an adapter to reappear after a USB reset.
 
     A USB reset disconnects the adapter and triggers a re-enumeration that may
@@ -642,8 +652,9 @@ async def _await_adapter_after_usb_reset(hci_name: str, mac: str) -> bool:
     DBUS_REGISTER_TIME wait, so poll for the adapter to reappear instead of
     reporting failure after a single lookup.
 
-    Returns True once the adapter is back (and rfkill, if newly blocked, was
-    cleared), or False if it never reappears or stays rfkill-blocked.
+    Reports recovered once the adapter is back (and rfkill, if newly blocked,
+    was cleared), and not recovered if it never reappears or stays
+    rfkill-blocked.
     """
     for attempt in range(1, POST_RESET_LOOKUP_ATTEMPTS + 1):
         async with _get_adapter(hci_name, mac) as adapter:
@@ -661,9 +672,9 @@ async def _await_adapter_after_usb_reset(hci_name: str, mac: str) -> bool:
                         "rfkill has blocked %s, and could not be unblocked",
                         adapter.name,
                     )
-                    return False
+                    return AdapterRecoveryResult(False, hci_name)
 
-                return True
+                return AdapterRecoveryResult(True, hci_name)
 
         if attempt < POST_RESET_LOOKUP_ATTEMPTS:
             _LOGGER.debug(
@@ -682,7 +693,7 @@ async def _await_adapter_after_usb_reset(hci_name: str, mac: str) -> bool:
         mac,
         hci_name,
     )
-    return False
+    return AdapterRecoveryResult(False, hci_name)
 
 
 @asynccontextmanager
