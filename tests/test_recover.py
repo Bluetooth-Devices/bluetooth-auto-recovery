@@ -1559,40 +1559,35 @@ async def test_recover_adapter_with_result_not_found() -> None:
 
 
 @pytest.mark.asyncio
-async def test_recover_adapter_with_result_already_moved() -> None:
-    # The kernel already moved the adapter before recovery started.
+@pytest.mark.parametrize(
+    ("power_cycle_ok", "usb_reset", "recovered"),
+    [
+        (True, None, True),
+        (False, recover.USBResetOutcome.FAILED, False),
+    ],
+    ids=["recovered", "reset_failed"],
+)
+async def test_recover_adapter_with_result_already_moved(
+    power_cycle_ok: bool,
+    usb_reset: recover.USBResetOutcome | None,
+    recovered: bool,
+) -> None:
+    # The kernel already moved the adapter before recovery started; the new
+    # name is reported even when recovery fails.
     ctl = _resolved_adapter()
     ctl.idx = 1
     ctl.hci_name = "hci1"
     with (
         patch.object(recover, "_get_adapter", return_value=adapter_cm(ctl)),
         patch.object(recover, "_check_or_unblock_rfkill", AsyncMock(return_value=True)),
-        patch.object(recover, "_power_cycle_adapter", AsyncMock(return_value=True)),
-        patch.object(recover.asyncio, "sleep", AsyncMock()),
-    ):
-        result = await recover.recover_adapter_with_result(0, "AA:BB:CC:DD:EE:FF")
-    assert result == recover.AdapterRecoveryResult(True, "hci1")
-
-
-@pytest.mark.asyncio
-async def test_recover_adapter_with_result_moved_but_reset_failed() -> None:
-    # The name is reported even when recovery itself fails.
-    ctl = _resolved_adapter()
-    ctl.idx = 1
-    ctl.hci_name = "hci1"
-    with (
-        patch.object(recover, "_get_adapter", return_value=adapter_cm(ctl)),
-        patch.object(recover, "_check_or_unblock_rfkill", AsyncMock(return_value=True)),
-        patch.object(recover, "_power_cycle_adapter", AsyncMock(return_value=False)),
         patch.object(
-            recover,
-            "_usb_reset_adapter",
-            AsyncMock(return_value=recover.USBResetOutcome.FAILED),
+            recover, "_power_cycle_adapter", AsyncMock(return_value=power_cycle_ok)
         ),
+        patch.object(recover, "_usb_reset_adapter", AsyncMock(return_value=usb_reset)),
         patch.object(recover.asyncio, "sleep", AsyncMock()),
     ):
         result = await recover.recover_adapter_with_result(0, "AA:BB:CC:DD:EE:FF")
-    assert result == recover.AdapterRecoveryResult(False, "hci1")
+    assert result == recover.AdapterRecoveryResult(recovered, "hci1")
 
 
 @pytest.mark.asyncio

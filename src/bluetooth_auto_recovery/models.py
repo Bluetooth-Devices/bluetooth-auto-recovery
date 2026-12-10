@@ -7,9 +7,7 @@ from dataclasses import dataclass
 class AdapterRecoveryResult:
     """The outcome of recovering an adapter.
 
-    ``hci_name`` is the name the adapter was last found under, which differs
-    from the requested one when the adapter moved (e.g. ``hci0`` -> ``hci1``).
-    It is ``None`` when the adapter was never found.
+    ``hci_name`` is the name it was last found under, or None if never found.
     """
 
     recovered: bool

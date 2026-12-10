@@ -652,9 +652,8 @@ async def _await_adapter_after_usb_reset(
     DBUS_REGISTER_TIME wait, so poll for the adapter to reappear instead of
     reporting failure after a single lookup.
 
-    Reports recovered once the adapter is back (and rfkill, if newly blocked,
-    was cleared), and not recovered if it never reappears or stays
-    rfkill-blocked.
+    Recovered once the adapter is back (and rfkill, if newly blocked, was
+    cleared); not recovered if it never reappears or stays rfkill-blocked.
     """
     for attempt in range(1, POST_RESET_LOOKUP_ATTEMPTS + 1):
         async with _get_adapter(hci_name, mac) as adapter:

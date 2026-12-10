@@ -31,48 +31,38 @@ async def test_recover_adapter():
     bluetooth_auto_recovery.recover_adapter = recover.recover_adapter
 
 
+@pytest.fixture
+def cached_recover_module():
+    """Put a mock recover module in the cache, restoring the cache afterwards."""
+    key = f"{bluetooth_auto_recovery.__name__}.recover"
+    mock_module = MagicMock()
+    prev = bluetooth_auto_recovery._MODULE_CACHE.get(key)
+    bluetooth_auto_recovery._MODULE_CACHE[key] = mock_module
+    yield mock_module
+    if prev is None:
+        bluetooth_auto_recovery._MODULE_CACHE.pop(key, None)
+    else:
+        bluetooth_auto_recovery._MODULE_CACHE[key] = prev
+
+
 @pytest.mark.asyncio
-async def test_recover_adapter_uses_cached_module():
+@pytest.mark.parametrize(
+    ("wrapper", "name", "expected"),
+    [
+        (_RECOVER_ADAPTER_WRAPPER, "recover_adapter", True),
+        (
+            _RECOVER_ADAPTER_WITH_RESULT_WRAPPER,
+            "recover_adapter_with_result",
+            bluetooth_auto_recovery.AdapterRecoveryResult(True, "hci1"),
+        ),
+    ],
+)
+async def test_wrapper_uses_cached_module(
+    cached_recover_module, wrapper, name, expected
+):
     """A cached recover module is reused without re-importing."""
-    key = f"{bluetooth_auto_recovery.__name__}.recover"
-    mock_module = MagicMock()
-    mock_module.recover_adapter = AsyncMock(return_value=True)
+    mock_function = AsyncMock(return_value=expected)
+    setattr(cached_recover_module, name, mock_function)
 
-    prev = bluetooth_auto_recovery._MODULE_CACHE.get(key)
-    bluetooth_auto_recovery._MODULE_CACHE[key] = mock_module
-    try:
-        result = await _RECOVER_ADAPTER_WRAPPER(1, "AA:BB:CC:DD:EE:FF", True)
-    finally:
-        if prev is None:
-            bluetooth_auto_recovery._MODULE_CACHE.pop(key, None)
-        else:
-            bluetooth_auto_recovery._MODULE_CACHE[key] = prev
-
-    assert result is True
-    mock_module.recover_adapter.assert_awaited_once_with(1, "AA:BB:CC:DD:EE:FF", True)
-
-
-@pytest.mark.asyncio
-async def test_recover_adapter_with_result_uses_cached_module():
-    """The result wrapper reuses the cached recover module."""
-    key = f"{bluetooth_auto_recovery.__name__}.recover"
-    expected = bluetooth_auto_recovery.AdapterRecoveryResult(True, "hci1")
-    mock_module = MagicMock()
-    mock_module.recover_adapter_with_result = AsyncMock(return_value=expected)
-
-    prev = bluetooth_auto_recovery._MODULE_CACHE.get(key)
-    bluetooth_auto_recovery._MODULE_CACHE[key] = mock_module
-    try:
-        result = await _RECOVER_ADAPTER_WITH_RESULT_WRAPPER(
-            0, "AA:BB:CC:DD:EE:FF", False
-        )
-    finally:
-        if prev is None:
-            bluetooth_auto_recovery._MODULE_CACHE.pop(key, None)
-        else:
-            bluetooth_auto_recovery._MODULE_CACHE[key] = prev
-
-    assert result is expected
-    mock_module.recover_adapter_with_result.assert_awaited_once_with(
-        0, "AA:BB:CC:DD:EE:FF", False
-    )
+    assert await wrapper(1, "AA:BB:CC:DD:EE:FF", True) is expected
+    mock_function.assert_awaited_once_with(1, "AA:BB:CC:DD:EE:FF", True)
