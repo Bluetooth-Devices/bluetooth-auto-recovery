@@ -58,6 +58,8 @@ returns an `AdapterRecoveryResult`:
 - **`hci_name`** (`str | None`) — the name the adapter was last found under,
   or `None` if it was never found. It is set even when recovery fails, since
   the adapter can be present under a new name while recovery reports failure.
+  When `recovered` is `False` the adapter may not be present under this name;
+  if it never came back after a USB reset, this is the name from before it.
 
 ```python
 from bluetooth_auto_recovery import recover_adapter_with_result

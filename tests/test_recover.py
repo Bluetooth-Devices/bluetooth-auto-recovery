@@ -1591,18 +1591,35 @@ async def test_recover_adapter_with_result_already_moved(
 
 
 @pytest.mark.asyncio
-async def test_recover_adapter_with_result_moved_by_usb_reset() -> None:
+@pytest.mark.parametrize(
+    ("reappears", "rfkill_cleared", "expected"),
+    [
+        pytest.param(True, True, (True, "hci1"), id="recovered"),
+        pytest.param(True, False, (False, "hci1"), id="rfkill_blocked"),
+        pytest.param(False, True, (False, "hci0"), id="never_reappears"),
+    ],
+)
+async def test_recover_adapter_with_result_moved_by_usb_reset(
+    reappears: bool, rfkill_cleared: bool, expected: tuple[bool, str]
+) -> None:
     first = _resolved_adapter()
     moved = _resolved_adapter()
     moved.idx = 1
     moved.hci_name = "hci1"
+    after_reset = (
+        [adapter_cm(moved)]
+        if reappears
+        else [adapter_cm(None) for _ in range(recover.POST_RESET_LOOKUP_ATTEMPTS)]
+    )
     with (
         patch.object(
-            recover,
-            "_get_adapter",
-            side_effect=[adapter_cm(first), adapter_cm(moved)],
+            recover, "_get_adapter", side_effect=[adapter_cm(first), *after_reset]
         ),
-        patch.object(recover, "_check_or_unblock_rfkill", AsyncMock(return_value=True)),
+        patch.object(
+            recover,
+            "_check_or_unblock_rfkill",
+            AsyncMock(side_effect=[True, rfkill_cleared]),
+        ),
         patch.object(recover, "_power_cycle_adapter", AsyncMock(return_value=False)),
         patch.object(
             recover,
@@ -1612,4 +1629,4 @@ async def test_recover_adapter_with_result_moved_by_usb_reset() -> None:
         patch.object(recover.asyncio, "sleep", AsyncMock()),
     ):
         result = await recover.recover_adapter_with_result(0, "AA:BB:CC:DD:EE:FF")
-    assert result == recover.AdapterRecoveryResult(True, "hci1")
+    assert result == recover.AdapterRecoveryResult(*expected)
