@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import errno
 import logging
+import sys
 import time
 from typing import cast
 from unittest.mock import AsyncMock, MagicMock, call, patch
@@ -28,6 +29,19 @@ from .conftest import adapter_cm, make_send_response
 # ---------------------------------------------------------------------------
 # Pure helpers
 # ---------------------------------------------------------------------------
+
+
+def test_rfkill_module_imports() -> None:
+    # Real pyric, not a mock: "from pyric.utils import rfkill" fails because
+    # pyric.utils sets __name__ = "utils", which left rfkill (and ioctl) as None.
+    assert recover.rfkill is not None
+    assert callable(recover.rfkill.rfkill_list)
+    assert recover.rfkill.dpath
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="fcntl is POSIX only")
+def test_ioctl_imports() -> None:
+    assert callable(recover.ioctl)
 
 
 @pytest.mark.parametrize(
