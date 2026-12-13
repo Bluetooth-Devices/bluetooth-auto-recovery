@@ -150,6 +150,11 @@ def rfkill_list_bluetooth(adapter: MGMTBluetoothCtl) -> RFKillInfo:
     )
 
 
+def _succeeded(response: btmgmt_protocol.Response) -> bool:
+    """Return True if a mgmt command reply has status 0x00 (Success)."""
+    return response.event_frame.status.value == 0x00
+
+
 class BluetoothMGMTProtocol:
     """Bluetooth MGMT protocol."""
 
@@ -251,8 +256,10 @@ class BluetoothMGMTProtocol:
                 self.future
                 and not self.future.done()
                 and (response := btmgmt_protocol.reader(data))
-                and response.cmd_response_frame
                 # A late reply to an earlier command must not resolve this one.
+                # Error replies (Command Status, or Command Complete with no
+                # parameters) resolve it too, so callers check the status and
+                # get it at once instead of waiting out the timeout.
                 and response.event_frame.command_opcode == self._opcode
             ):
                 self.future.set_result(response)
@@ -426,7 +433,7 @@ class MGMTBluetoothCtl:
         """
         protocol = self._require_protocol
         idxdata = await protocol.send("ReadControllerIndexList", None)
-        if idxdata.event_frame.status.value != 0x00:  # 0x00 - Success
+        if not _succeeded(idxdata):
             _LOGGER.error(
                 "Unable to get hci controllers index list! Event frame status: %s",
                 idxdata.event_frame.status,
@@ -440,6 +447,12 @@ class MGMTBluetoothCtl:
         for idx in hci_idx_list:
             hci_info = await protocol.send("ReadControllerInformation", idx)
             _LOGGER.debug("controller idx %s: %s", idx, hci_info)
+            if not _succeeded(hci_info):
+                # The controller may have gone away since the index list.
+                _LOGGER.debug(
+                    "Skipping controller idx %s: %s", idx, hci_info.event_frame.status
+                )
+                continue
             response = hci_info.cmd_response_frame
             mac: str = response.address.upper()
             self.presented_list[idx] = mac
@@ -475,6 +488,13 @@ class MGMTBluetoothCtl:
         protocol = self._require_protocol
         if self.idx is not None:
             response = await protocol.send("ReadControllerInformation", self.idx)
+            if not _succeeded(response):
+                _LOGGER.debug(
+                    "Reading %s power state failed: %s",
+                    self.name,
+                    response.event_frame.status,
+                )
+                return None
             return response.cmd_response_frame.current_settings.get(
                 btmgmt_protocol.SupportedSettings.Powered
             )
@@ -485,7 +505,7 @@ class MGMTBluetoothCtl:
         response = await self._require_protocol.send(
             "SetPowered", self.idx, int(new_state is True)
         )
-        return response.event_frame.status.value == 0x00  # 0x00 - Success
+        return _succeeded(response)
 
     async def wait_for_power_state(
         self, new_state: bool, timeout: float
@@ -497,7 +517,9 @@ class MGMTBluetoothCtl:
             async with asyncio_timeout(timeout):
                 while True:
                     current_state = await self.get_powered()
-                    if current_state == new_state:
+                    # None means the state could not be read (e.g. the adapter
+                    # is gone); polling again will not help.
+                    if current_state is None or current_state == new_state:
                         return current_state
                     await asyncio.sleep(0.1)
         except asyncio.TimeoutError:
