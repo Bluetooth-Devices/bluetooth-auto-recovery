@@ -1091,8 +1091,12 @@ def _make_protocol() -> BluetoothMGMTProtocol:
     return BluetoothMGMTProtocol(5, MagicMock())
 
 
-# A CommandComplete header; the reader only copies and parses reply events.
-_REPLY = struct.pack("<HHH", 0x0001, 0, 0)
+def _reply(params: bytes = b"") -> bytes:
+    """Build a CommandComplete message, the only kind the reader copies."""
+    return struct.pack("<HHH", 0x0001, 0, len(params)) + params
+
+
+_REPLY = _reply()
 
 
 def _reading_protocol(*recv_results: object) -> BluetoothMGMTProtocol:
@@ -1134,12 +1138,12 @@ async def test_protocol_start_reading_registers_one_reader() -> None:
 
 @pytest.mark.asyncio
 async def test_protocol_read_ready_handles_queued_messages_in_one_wakeup() -> None:
-    proto = _reading_protocol(_REPLY + b"1", _REPLY + b"2", _REPLY, BlockingIOError())
+    proto = _reading_protocol(_reply(b"1"), _reply(b"22"), _REPLY, BlockingIOError())
     with patch.object(proto, "data_received") as data_received:
         proto._read_ready()
     assert data_received.call_args_list == [
-        call(_REPLY + b"1"),
-        call(_REPLY + b"2"),
+        call(_reply(b"1")),
+        call(_reply(b"22")),
         call(_REPLY),
     ]
     assert proto.connected
@@ -1226,6 +1230,52 @@ async def test_protocol_read_ready_skips_replies_with_no_pending_command() -> No
 
 
 @pytest.mark.asyncio
+async def test_protocol_read_ready_skips_malformed_replies(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # The header says 4 parameter bytes but only 1 arrived, and the reverse.
+    short = struct.pack("<HHH", 0x0001, 0, 4) + b"1"
+    long = _REPLY + b"extra"
+    proto = _reading_protocol(short, long, BlockingIOError())
+    with (
+        caplog.at_level(logging.DEBUG, logger=recover.__name__),
+        patch.object(proto, "data_received") as data_received,
+    ):
+        proto._read_ready()
+    data_received.assert_not_called()
+    assert proto.connected
+    assert caplog.text.count("Ignoring malformed mgmt message") == 2
+
+
+@pytest.mark.asyncio
+async def test_protocol_read_ready_fails_fast_when_processing_raises() -> None:
+    proto = _reading_protocol(_REPLY, _REPLY)
+    future = proto.future
+    assert future is not None
+    with (
+        patch.object(recover.btmgmt_socket, "close") as mock_close,
+        patch.object(proto, "data_received", side_effect=RuntimeError("boom")),
+    ):
+        proto._read_ready()
+    # The rest of the queue is abandoned and the waiting command fails now.
+    assert cast("MagicMock", proto.sock).recv_into.call_count == 1
+    assert not proto.connected
+    mock_close.assert_called_once_with(proto.sock)
+    with pytest.raises(recover.btmgmt_socket.BluetoothSocketError):
+        future.result()
+
+
+@pytest.mark.asyncio
+async def test_protocol_close_uses_cached_fd() -> None:
+    proto = _reading_protocol()
+    # Once the socket is closed elsewhere, fileno() returns -1.
+    cast("MagicMock", proto.sock).fileno.return_value = -1
+    with patch.object(recover.btmgmt_socket, "close"):
+        assert proto.close() is True
+    cast("MagicMock", proto.loop).remove_reader.assert_called_once_with(99)
+
+
+@pytest.mark.asyncio
 async def test_protocol_close_is_idempotent() -> None:
     proto = _reading_protocol()
     with patch.object(recover.btmgmt_socket, "close") as mock_close:
@@ -1250,9 +1300,29 @@ async def test_protocol_data_received_resolves_future() -> None:
     proto.future = loop.create_future()
     response = MagicMock()
     response.cmd_response_frame = MagicMock()
+    proto._opcode = response.event_frame.command_opcode
     with patch.object(recover.btmgmt_protocol, "reader", return_value=response):
         proto.data_received(b"payload")
     assert proto.future.result() is response
+
+
+@pytest.mark.asyncio
+async def test_protocol_data_received_ignores_reply_to_other_command() -> None:
+    proto = _make_protocol()
+    proto.future = asyncio.get_running_loop().create_future()
+    proto._opcode = recover.btmgmt_protocol.Commands.ReadControllerInformation
+    # A late reply to an earlier SetPowered must not resolve this command.
+    reply = struct.pack(
+        "<HHHHBI",
+        0x0001,
+        0,
+        7,
+        recover.btmgmt_protocol.Commands.SetPowered.value,
+        0,
+        0,
+    )
+    proto.data_received(reply)
+    assert not proto.future.done()
 
 
 @pytest.mark.asyncio

@@ -162,13 +162,18 @@ class BluetoothMGMTProtocol:
         self.timeout = timeout
         self.loop = asyncio.get_running_loop()
         self.sock = sock
+        # Cached in start_reading(): fileno() is -1 once the socket is closed.
+        self._fd = -1
+        # The command whose reply the pending future is waiting for.
+        self._opcode: btmgmt_protocol.Commands | None = None
         # Reused for every read so a recv does not allocate a 64 KiB object.
         self._recv_view = memoryview(bytearray(_RECV_SIZE))
 
     def start_reading(self) -> None:
         """Register the socket's reader with the event loop."""
         self.sock.setblocking(False)
-        self.loop.add_reader(self.sock.fileno(), self._read_ready)
+        self._fd = self.sock.fileno()
+        self.loop.add_reader(self._fd, self._read_ready)
         self.connected = True
 
     def _read_ready(self) -> None:
@@ -188,15 +193,26 @@ class BluetoothMGMTProtocol:
                 return
             # Only a command reply can resolve the pending future, so skip the
             # copy and parse for everything else (mostly DEVICE_FOUND events).
+            # Each recv is one whole message, so its size must match the
+            # header's parameter length.
             future = self.future
             if (
-                future is not None
-                and not future.done()
-                and size >= _HEADER_SIZE
-                and view[0] in _REPLY_EVENT_CODES
-                and not view[1]
+                future is None
+                or future.done()
+                or size < _HEADER_SIZE
+                or view[0] not in _REPLY_EVENT_CODES
+                or view[1]
             ):
+                continue
+            if size != _HEADER_SIZE + (view[4] | view[5] << 8):
+                _LOGGER.debug("Ignoring malformed mgmt message of %s bytes", size)
+                continue
+            try:
                 self.data_received(bytes(view[:size]))
+            except Exception as exc:
+                _LOGGER.exception("Failed to process Bluetooth management reply")
+                self._fail(exc)
+                return
 
     def _fail(self, exc: Exception | None) -> None:
         """Close the socket, then report the loss once."""
@@ -215,7 +231,7 @@ class BluetoothMGMTProtocol:
         if not self.connected:
             return False
         self.connected = False
-        self.loop.remove_reader(self.sock.fileno())
+        self.loop.remove_reader(self._fd)
         btmgmt_socket.close(self.sock)
         return True
 
@@ -227,6 +243,8 @@ class BluetoothMGMTProtocol:
                 and not self.future.done()
                 and (response := btmgmt_protocol.reader(data))
                 and response.cmd_response_frame
+                # A late reply to an earlier command must not resolve this one.
+                and response.event_frame.command_opcode == self._opcode
             ):
                 self.future.set_result(response)
         except ValueError as ex:
@@ -239,6 +257,7 @@ class BluetoothMGMTProtocol:
         if not self.connected:
             raise btmgmt_socket.BluetoothSocketError(_CONNECTION_CLOSED)
         pkt_objs = btmgmt_protocol.command(*args)
+        self._opcode = btmgmt_protocol.Commands[args[0]]
         self.future = self.loop.create_future()
         # Use sock.send and ignore its return value: on some kernels (e.g. Odroid
         # M1 with 6.12.43-haos) sendto() returns 0 even though the data was sent.
