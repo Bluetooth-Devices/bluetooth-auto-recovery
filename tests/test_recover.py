@@ -7,6 +7,8 @@ import errno
 import logging
 import os
 from pathlib import Path
+import socket
+import struct
 import subprocess
 import sys
 import time
@@ -170,28 +172,17 @@ def test_name_property(adapter: MGMTBluetoothCtl) -> None:
 
 
 @pytest.mark.asyncio
-async def test_close_closes_transport_and_socket() -> None:
+async def test_close_closes_protocol() -> None:
     ctl = MGMTBluetoothCtl("hci0", "AA:BB:CC:DD:EE:FF", 5)
-    transport = MagicMock()
     protocol = MagicMock()
-    protocol.transport = transport
     ctl.protocol = cast("BluetoothMGMTProtocol | None", protocol)
     ctl.sock = MagicMock()
-    with patch.object(recover.btmgmt_socket, "close") as mock_close:
-        await ctl.close()
-    transport.close.assert_called_once()
+    await ctl.close()
+    await ctl.close()
+    # The protocol owns the socket, so only it closes it.
+    protocol.close.assert_called_once_with()
     assert ctl.protocol is None
-    mock_close.assert_called_once_with(ctl.sock)
-
-
-@pytest.mark.asyncio
-async def test_close_no_protocol() -> None:
-    ctl = MGMTBluetoothCtl("hci0", "AA:BB:CC:DD:EE:FF", 5)
-    ctl.protocol = None
-    ctl.sock = MagicMock()
-    with patch.object(recover.btmgmt_socket, "close") as mock_close:
-        await ctl.close()
-    mock_close.assert_called_once_with(ctl.sock)
+    assert ctl.sock is None
 
 
 def test_require_protocol_raises_before_setup() -> None:
@@ -1097,17 +1088,242 @@ async def test_get_adapter_skips_close_when_construction_fails() -> None:
 
 
 def _make_protocol() -> BluetoothMGMTProtocol:
-    loop = asyncio.get_running_loop()
-    return BluetoothMGMTProtocol(5, loop.create_future(), MagicMock())
+    return BluetoothMGMTProtocol(5, MagicMock())
+
+
+def _reply(params: bytes = b"") -> bytes:
+    """Build a CommandComplete message, the only kind the reader copies."""
+    return struct.pack("<HHH", 0x0001, 0, len(params)) + params
+
+
+_REPLY = _reply()
+
+
+def _reading_protocol(*recv_results: object) -> BluetoothMGMTProtocol:
+    """Build a connected protocol whose socket returns the given recv results.
+
+    Each result is a bytes message, an exception to raise, or 0 for EOF.
+    """
+    sock = MagicMock()
+    sock.fileno.return_value = 99
+    results = iter(recv_results)
+
+    def recv_into(buffer: bytearray) -> int:
+        result = next(results)
+        if isinstance(result, BaseException):
+            raise result
+        if isinstance(result, int):
+            return result
+        assert isinstance(result, bytes)
+        buffer[: len(result)] = result
+        return len(result)
+
+    sock.recv_into.side_effect = recv_into
+    proto = BluetoothMGMTProtocol(5, sock)
+    proto.loop = MagicMock()
+    proto.start_reading()
+    # A command is waiting, so reply events are handed to data_received.
+    proto.future = asyncio.get_running_loop().create_future()
+    return proto
 
 
 @pytest.mark.asyncio
-async def test_protocol_connection_made_resolves_future() -> None:
+async def test_protocol_start_reading_registers_one_reader() -> None:
+    proto = _reading_protocol()
+    assert proto.connected
+    cast("MagicMock", proto.sock).setblocking.assert_called_once_with(False)
+    loop = cast("MagicMock", proto.loop)
+    loop.add_reader.assert_called_once_with(99, proto._read_ready)
+
+
+@pytest.mark.asyncio
+async def test_protocol_read_ready_handles_queued_messages_in_one_wakeup() -> None:
+    proto = _reading_protocol(_reply(b"1"), _reply(b"22"), _REPLY, BlockingIOError())
+    with patch.object(proto, "data_received") as data_received:
+        proto._read_ready()
+    assert data_received.call_args_list == [
+        call(_reply(b"1")),
+        call(_reply(b"22")),
+        call(_REPLY),
+    ]
+    assert proto.connected
+
+
+@pytest.mark.asyncio
+async def test_protocol_read_ready_stops_at_bound() -> None:
+    bound = recover._MAX_READS_PER_WAKEUP
+    proto = _reading_protocol(*([_REPLY] * (bound + 5)))
+    with patch.object(proto, "data_received") as data_received:
+        proto._read_ready()
+    assert data_received.call_count == bound
+    assert cast("MagicMock", proto.sock).recv_into.call_count == bound
+    # The rest stays queued for the next wake-up; the socket stays open.
+    assert proto.connected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exc", [BlockingIOError(), InterruptedError()])
+async def test_protocol_read_ready_stops_when_queue_empty(exc: Exception) -> None:
+    proto = _reading_protocol(exc)
+    with patch.object(proto, "data_received") as data_received:
+        proto._read_ready()
+    data_received.assert_not_called()
+    assert proto.connected
+    cast("MagicMock", proto.loop).remove_reader.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("result", [0, OSError(errno.ENETDOWN, "down")])
+async def test_protocol_read_ready_eof_or_error_tears_down_once(
+    result: object,
+) -> None:
+    proto = _reading_protocol(_REPLY, result)
+    assert proto.future is not None
+    with (
+        patch.object(recover.btmgmt_socket, "close") as mock_close,
+        patch.object(proto, "data_received"),
+    ):
+        proto._read_ready()
+        # A later failure after teardown does nothing.
+        proto._fail(OSError("again"))
+    assert not proto.connected
+    cast("MagicMock", proto.loop).remove_reader.assert_called_once_with(99)
+    mock_close.assert_called_once_with(proto.sock)
+    # A command waiting for its reply fails now instead of timing out.
+    with pytest.raises(recover.btmgmt_socket.BluetoothSocketError):
+        proto.future.result()
+
+
+@pytest.mark.asyncio
+async def test_protocol_read_ready_error_with_no_pending_command(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    proto = _reading_protocol(OSError(errno.ENETDOWN, "down"))
+    proto.future = None
+    with patch.object(recover.btmgmt_socket, "close"):
+        proto._read_ready()
+    assert not proto.connected
+    assert "connection lost: [Errno" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_protocol_read_ready_skips_messages_that_cannot_be_replies() -> None:
+    proto = _reading_protocol(
+        struct.pack("<HHH", 0x0012, 0, 0),  # DEVICE_FOUND
+        struct.pack("<HHH", 0x0101, 0, 0),  # low byte matches, high byte does not
+        b"\x01",  # shorter than a header
+        BlockingIOError(),
+    )
+    with patch.object(proto, "data_received") as data_received:
+        proto._read_ready()
+    data_received.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_protocol_read_ready_skips_replies_with_no_pending_command() -> None:
+    proto = _reading_protocol(_REPLY, _REPLY, BlockingIOError())
+    proto.future = None
+    with patch.object(proto, "data_received") as data_received:
+        proto._read_ready()
+    data_received.assert_not_called()
+    assert cast("MagicMock", proto.sock).recv_into.call_count == 3
+
+
+@pytest.mark.asyncio
+async def test_protocol_read_ready_skips_malformed_replies(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # The header says 4 parameter bytes but only 1 arrived, and the reverse.
+    short = struct.pack("<HHH", 0x0001, 0, 4) + b"1"
+    long = _REPLY + b"extra"
+    proto = _reading_protocol(short, long, BlockingIOError())
+    with (
+        caplog.at_level(logging.WARNING, logger=recover.__name__),
+        patch.object(proto, "data_received") as data_received,
+    ):
+        proto._read_ready()
+    data_received.assert_not_called()
+    assert proto.connected
+    assert caplog.text.count("Ignoring malformed Bluetooth management reply") == 2
+
+
+@pytest.mark.asyncio
+async def test_protocol_read_ready_fails_fast_when_processing_raises() -> None:
+    proto = _reading_protocol(_REPLY, _REPLY)
+    future = proto.future
+    assert future is not None
+    with (
+        patch.object(recover.btmgmt_socket, "close") as mock_close,
+        patch.object(proto, "data_received", side_effect=RuntimeError("boom")),
+    ):
+        proto._read_ready()
+    # The rest of the queue is abandoned and the waiting command fails now.
+    assert cast("MagicMock", proto.sock).recv_into.call_count == 1
+    assert not proto.connected
+    mock_close.assert_called_once_with(proto.sock)
+    with pytest.raises(recover.btmgmt_socket.BluetoothSocketError):
+        future.result()
+
+
+@pytest.mark.asyncio
+async def test_protocol_close_fails_waiting_command() -> None:
+    proto = _reading_protocol()
+    future = proto.future
+    assert future is not None
+    with patch.object(recover.btmgmt_socket, "close"):
+        assert proto.close() is True
+    # An explicit close fails the waiting command now instead of timing out.
+    with pytest.raises(recover.btmgmt_socket.BluetoothSocketError):
+        future.result()
+
+
+@pytest.mark.asyncio
+async def test_protocol_close_closes_socket_when_remove_reader_raises() -> None:
+    proto = _reading_protocol()
+    cast("MagicMock", proto.loop).remove_reader.side_effect = RuntimeError("closed")
+    with (
+        patch.object(recover.btmgmt_socket, "close") as mock_close,
+        pytest.raises(RuntimeError, match="closed"),
+    ):
+        proto.close()
+    mock_close.assert_called_once_with(proto.sock)
+    assert not proto.connected
+
+
+@pytest.mark.asyncio
+async def test_protocol_eof_is_logged(caplog: pytest.LogCaptureFixture) -> None:
+    proto = _reading_protocol(0)
+    with patch.object(recover.btmgmt_socket, "close"):
+        proto._read_ready()
+    assert "socket closed by the kernel" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_protocol_close_uses_cached_fd() -> None:
+    proto = _reading_protocol()
+    # Once the socket is closed elsewhere, fileno() returns -1.
+    cast("MagicMock", proto.sock).fileno.return_value = -1
+    with patch.object(recover.btmgmt_socket, "close"):
+        assert proto.close() is True
+    cast("MagicMock", proto.loop).remove_reader.assert_called_once_with(99)
+
+
+@pytest.mark.asyncio
+async def test_protocol_close_is_idempotent() -> None:
+    proto = _reading_protocol()
+    with patch.object(recover.btmgmt_socket, "close") as mock_close:
+        assert proto.close() is True
+        assert proto.close() is False
+    cast("MagicMock", proto.loop).remove_reader.assert_called_once_with(99)
+    mock_close.assert_called_once_with(proto.sock)
+
+
+@pytest.mark.asyncio
+async def test_protocol_close_before_start_does_nothing() -> None:
     proto = _make_protocol()
-    transport = MagicMock()
-    proto.connection_made(transport)
-    assert proto.transport is transport
-    assert proto.connection_mode_future.done()
+    with patch.object(recover.btmgmt_socket, "close") as mock_close:
+        assert proto.close() is False
+    mock_close.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -1117,9 +1333,29 @@ async def test_protocol_data_received_resolves_future() -> None:
     proto.future = loop.create_future()
     response = MagicMock()
     response.cmd_response_frame = MagicMock()
+    proto._opcode = response.event_frame.command_opcode
     with patch.object(recover.btmgmt_protocol, "reader", return_value=response):
         proto.data_received(b"payload")
     assert proto.future.result() is response
+
+
+@pytest.mark.asyncio
+async def test_protocol_data_received_ignores_reply_to_other_command() -> None:
+    proto = _make_protocol()
+    proto.future = asyncio.get_running_loop().create_future()
+    proto._opcode = recover.btmgmt_protocol.Commands.ReadControllerInformation
+    # A late reply to an earlier SetPowered must not resolve this command.
+    reply = struct.pack(
+        "<HHHHBI",
+        0x0001,
+        0,
+        7,
+        recover.btmgmt_protocol.Commands.SetPowered.value,
+        0,
+        0,
+    )
+    proto.data_received(reply)
+    assert not proto.future.done()
 
 
 @pytest.mark.asyncio
@@ -1136,9 +1372,8 @@ async def test_protocol_data_received_ignores_value_error() -> None:
 
 
 @pytest.mark.asyncio
-async def test_protocol_send_without_transport_raises() -> None:
+async def test_protocol_send_when_not_connected_raises() -> None:
     proto = _make_protocol()
-    proto.transport = None
     with (
         patch.object(recover.btmgmt_protocol, "command", return_value=[]),
         pytest.raises(recover.btmgmt_socket.BluetoothSocketError),
@@ -1149,7 +1384,7 @@ async def test_protocol_send_without_transport_raises() -> None:
 @pytest.mark.asyncio
 async def test_protocol_send_writes_to_socket_directly() -> None:
     proto = _make_protocol()
-    proto.transport = MagicMock()
+    proto.connected = True
     frame = MagicMock()
     frame.octets = b"data"
     with patch.object(recover.btmgmt_protocol, "command", return_value=[frame]):
@@ -1158,9 +1393,7 @@ async def test_protocol_send_writes_to_socket_directly() -> None:
         assert proto.future is not None
         proto.future.set_result("RESPONSE")
         result = await task
-    # The kernel-ABI workaround writes to the raw socket, not the transport.
     cast("MagicMock", proto.sock).send.assert_called_once_with(b"data")
-    cast("MagicMock", proto.transport).write.assert_not_called()
     assert result == "RESPONSE"
 
 
@@ -1168,7 +1401,7 @@ async def test_protocol_send_writes_to_socket_directly() -> None:
 async def test_protocol_send_times_out() -> None:
     proto = _make_protocol()
     proto.timeout = 0.01
-    proto.transport = MagicMock()
+    proto.connected = True
     frame = MagicMock()
     frame.octets = b"data"
     with (
@@ -1186,25 +1419,6 @@ async def test_protocol_timeout_future_sets_exception() -> None:
     proto._timeout_future(fut)
     with pytest.raises(asyncio.TimeoutError):
         fut.result()
-
-
-@pytest.mark.asyncio
-async def test_protocol_connection_lost_clears_transport() -> None:
-    proto = _make_protocol()
-    proto.transport = MagicMock()
-    proto.connection_lost(OSError("dropped"))
-    assert proto.transport is None
-
-
-@pytest.mark.asyncio
-async def test_protocol_connection_made_with_resolved_future() -> None:
-    proto = _make_protocol()
-    # Future already resolved (e.g. a second connection_made) must not be
-    # resolved again, but the transport is still recorded.
-    proto.connection_mode_future.set_result(None)
-    transport = MagicMock()
-    proto.connection_made(transport)
-    assert proto.transport is transport
 
 
 @pytest.mark.asyncio
@@ -1229,12 +1443,47 @@ async def test_protocol_timeout_future_noop_when_already_done() -> None:
 
 
 @pytest.mark.asyncio
-async def test_protocol_connection_lost_without_exc() -> None:
-    proto = _make_protocol()
-    proto.transport = MagicMock()
-    # A clean close (exc is None) clears the transport without warning.
-    proto.connection_lost(None)
-    assert proto.transport is None
+@pytest.mark.skipif(sys.platform == "win32", reason="needs AF_UNIX socketpair")
+async def test_protocol_end_to_end_reply_behind_event_flood() -> None:
+    """A command reply queued behind a burst of events still resolves."""
+    ours, kernel = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+    for sock in (ours, kernel):
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1 << 20)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 20)
+    proto = BluetoothMGMTProtocol(5, ours)
+    proto.start_reading()
+    mgmt = recover.btmgmt_protocol
+    command = b"".join(
+        frame.octets for frame in mgmt.command("ReadControllerIndexList", None) if frame
+    )
+    # DEVICE_FOUND events, then the CommandComplete for ReadControllerIndexList:
+    # status 0, one controller, index 0.
+    event = struct.pack("<HHH", mgmt.Events.DeviceFoundEvent.value, 0, 14) + bytes(14)
+    reply = struct.pack(
+        "<HHHHBHH",
+        mgmt.Events.CommandCompleteEvent.value,
+        0xFFFF,
+        7,
+        mgmt.Commands.ReadControllerIndexList.value,
+        0,
+        1,
+        0,
+    )
+    burst = recover._MAX_READS_PER_WAKEUP * 2 + 3
+    try:
+        task = asyncio.ensure_future(proto.send("ReadControllerIndexList", None))
+        await asyncio.sleep(0)
+        assert kernel.recv(64) == command
+        for _ in range(burst):
+            kernel.send(event)
+        kernel.send(reply)
+        response = await task
+        assert response.cmd_response_frame.num_controllers == 1
+    finally:
+        proto.close()
+        kernel.close()
+    assert ours.fileno() == -1
+    assert not proto.connected
 
 
 # ---------------------------------------------------------------------------
@@ -1246,63 +1495,35 @@ async def test_protocol_connection_lost_without_exc() -> None:
 async def test_setup_success() -> None:
     ctl = MGMTBluetoothCtl("hci0", "AA:BB:CC:DD:EE:FF", 5)
     sock = MagicMock()
+    sock.fileno.return_value = 42
     loop = asyncio.get_running_loop()
-
-    async def fake_create(sock_arg, factory, *args, **kwargs):
-        proto = factory()
-        proto.connection_made(MagicMock())
-        return (MagicMock(), proto)
-
     with (
         patch.object(recover.btmgmt_socket, "open", return_value=sock),
-        patch.object(loop, "_create_connection_transport", fake_create),
+        patch.object(loop, "add_reader") as add_reader,
         patch.object(recover.MGMTBluetoothCtl, "_find_controller", AsyncMock()),
     ):
         await ctl.setup()
     assert ctl.sock is sock
     assert isinstance(ctl.protocol, BluetoothMGMTProtocol)
+    assert ctl.protocol.connected
+    add_reader.assert_called_once_with(42, ctl.protocol._read_ready)
 
 
 @pytest.mark.asyncio
-async def test_setup_raises_on_unexpected_protocol_type() -> None:
+async def test_setup_closes_socket_when_reader_fails() -> None:
     ctl = MGMTBluetoothCtl("hci0", "AA:BB:CC:DD:EE:FF", 5)
     sock = MagicMock()
     loop = asyncio.get_running_loop()
-
-    async def fake_create(sock_arg, factory, *args, **kwargs):
-        # Drive the connection_made_future, then return a wrong-type protocol.
-        proto = factory()
-        proto.connection_made(MagicMock())
-        return (MagicMock(), MagicMock(spec=object))
-
     with (
         patch.object(recover.btmgmt_socket, "open", return_value=sock),
-        patch.object(loop, "_create_connection_transport", fake_create),
-        pytest.raises(TypeError, match="Unexpected protocol type"),
-    ):
-        await ctl.setup()
-
-
-@pytest.mark.asyncio
-async def test_setup_timeout_closes_socket() -> None:
-    ctl = MGMTBluetoothCtl("hci0", "AA:BB:CC:DD:EE:FF", 5)
-    sock = MagicMock()
-    loop = asyncio.get_running_loop()
-
-    async def hang(*args, **kwargs):
-        await asyncio.sleep(10)
-
-    real_timeout = recover.asyncio_timeout
-
-    with (
-        patch.object(recover.btmgmt_socket, "open", return_value=sock),
-        patch.object(loop, "_create_connection_transport", hang),
-        patch.object(recover, "asyncio_timeout", lambda _t: real_timeout(0.01)),
+        patch.object(loop, "add_reader", side_effect=OSError("bad fd")),
         patch.object(recover.btmgmt_socket, "close") as mock_close,
-        pytest.raises(asyncio.TimeoutError),
+        pytest.raises(OSError, match="bad fd"),
     ):
         await ctl.setup()
     mock_close.assert_called_once_with(sock)
+    assert ctl.sock is None
+    assert ctl.protocol is None
 
 
 # ---------------------------------------------------------------------------

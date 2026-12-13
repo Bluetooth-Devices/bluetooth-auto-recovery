@@ -27,7 +27,7 @@ try:
 except ImportError:  # pragma: no cover - platform without pyric
     rfkill = None
 
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 from bluetooth_adapters import get_adapters_from_hci
 from btsocket import btmgmt_protocol, btmgmt_socket
@@ -62,6 +62,20 @@ POST_RESET_LOOKUP_ATTEMPTS = 3
 POST_RESET_LOOKUP_RETRY_TIME = 2
 
 MGMT_PROTOCOL_TIMEOUT = 5
+
+# Every mgmt event, including DEVICE_FOUND for all adapters, is broadcast to
+# every control socket, and each recv returns exactly one message: a 6 byte
+# header plus up to 65535 bytes of parameters.
+_HEADER_SIZE = 6
+_RECV_SIZE = _HEADER_SIZE + 0xFFFF
+# Low bytes of the Command Complete (0x0001) and Command Status (0x0002) event
+# codes, the only events that carry a command reply.
+_REPLY_EVENT_CODES = (0x01, 0x02)
+_CONNECTION_CLOSED = "Connection was closed"
+# Messages read per wake-up. Reading the queue down in one callback keeps it
+# from filling during scan bursts (a full queue makes the kernel drop command
+# replies with ENOMEM), while the bound stops a flood from starving the loop.
+_MAX_READS_PER_WAKEUP = 64
 
 # https://git.kernel.org/pub/scm/bluetooth/bluez.git/tree/lib/hci.h
 HCIDEVUP = 0x400448C9  # 201
@@ -136,37 +150,110 @@ def rfkill_list_bluetooth(adapter: MGMTBluetoothCtl) -> RFKillInfo:
     )
 
 
-class BluetoothMGMTProtocol(asyncio.Protocol):
+class BluetoothMGMTProtocol:
     """Bluetooth MGMT protocol."""
 
-    def __init__(
-        self,
-        timeout: float,
-        connection_mode_future: asyncio.Future[None],
-        sock: socket.socket,
-    ) -> None:
+    def __init__(self, timeout: float, sock: socket.socket) -> None:
         """Initialize the protocol."""
         self.future: asyncio.Future[btmgmt_protocol.Response] | None = None
-        self.transport: asyncio.Transport | None = None
+        # True from start_reading() until the socket is closed. The reader
+        # registered in start_reading() is the only code that reads the socket.
+        self.connected = False
         self.timeout = timeout
-        self.connection_mode_future = connection_mode_future
         self.loop = asyncio.get_running_loop()
         self.sock = sock
+        # Cached in start_reading(): fileno() is -1 once the socket is closed.
+        self._fd = -1
+        # The command whose reply the pending future is waiting for.
+        self._opcode: btmgmt_protocol.Commands | None = None
+        # Reused for every read so a recv does not allocate a 64 KiB object.
+        self._recv_view = memoryview(bytearray(_RECV_SIZE))
 
-    def connection_made(self, transport: asyncio.BaseTransport) -> None:
-        """Handle connection made."""
-        if not self.connection_mode_future.done():
-            self.connection_mode_future.set_result(None)
-        self.transport = cast("asyncio.Transport", transport)
+    def start_reading(self) -> None:
+        """Register the socket's reader with the event loop."""
+        self.sock.setblocking(False)
+        self._fd = self.sock.fileno()
+        self.loop.add_reader(self._fd, self._read_ready)
+        self.connected = True
+
+    def _read_ready(self) -> None:
+        """Read the queued mgmt messages, up to a bound per wake-up."""
+        sock = self.sock
+        view = self._recv_view
+        for _ in range(_MAX_READS_PER_WAKEUP):
+            try:
+                size = sock.recv_into(view)
+            except (BlockingIOError, InterruptedError):
+                return
+            except OSError as exc:
+                self._fail(exc)
+                return
+            if not size:
+                self._fail(None)
+                return
+            # Only a command reply can resolve the pending future, so skip the
+            # copy and parse for everything else (mostly DEVICE_FOUND events).
+            # Each recv is one whole message, so its size must match the
+            # header's parameter length.
+            future = self.future
+            if (
+                future is None
+                or future.done()
+                or size < _HEADER_SIZE
+                or view[0] not in _REPLY_EVENT_CODES
+                or view[1]
+            ):
+                continue
+            if size != _HEADER_SIZE + (view[4] | view[5] << 8):
+                # Almost certainly the reply the waiting command needs.
+                _LOGGER.warning(
+                    "Ignoring malformed Bluetooth management reply of %s bytes",
+                    size,
+                )
+                continue
+            try:
+                self.data_received(bytes(view[:size]))
+            except Exception as exc:
+                _LOGGER.exception("Failed to process Bluetooth management reply")
+                self._fail(exc)
+                return
+
+    def _fail(self, exc: Exception | None) -> None:
+        """Report the lost socket, then close it."""
+        if not self.connected:
+            return
+        if exc:
+            _LOGGER.warning("Bluetooth management socket connection lost: %s", exc)
+        else:
+            _LOGGER.warning("Bluetooth management socket closed by the kernel")
+        self.close()
+
+    def close(self) -> bool:
+        """Stop reading and close the socket; return False if already closed."""
+        if not self.connected:
+            return False
+        self.connected = False
+        try:
+            self.loop.remove_reader(self._fd)
+        finally:
+            btmgmt_socket.close(self.sock)
+            # A command waiting for its reply fails now instead of timing out.
+            if self.future and not self.future.done():
+                self.future.set_exception(
+                    btmgmt_socket.BluetoothSocketError(_CONNECTION_CLOSED)
+                )
+        return True
 
     def data_received(self, data: bytes) -> None:
-        """Handle data received."""
+        """Handle one mgmt message."""
         try:
             if (
                 self.future
                 and not self.future.done()
                 and (response := btmgmt_protocol.reader(data))
                 and response.cmd_response_frame
+                # A late reply to an earlier command must not resolve this one.
+                and response.event_frame.command_opcode == self._opcode
             ):
                 self.future.set_result(response)
         except ValueError as ex:
@@ -176,15 +263,13 @@ class BluetoothMGMTProtocol(asyncio.Protocol):
 
     async def send(self, *args: Any) -> btmgmt_protocol.Response:
         """Send command."""
+        if not self.connected:
+            raise btmgmt_socket.BluetoothSocketError(_CONNECTION_CLOSED)
         pkt_objs = btmgmt_protocol.command(*args)
+        self._opcode = btmgmt_protocol.Commands[args[0]]
         self.future = self.loop.create_future()
-        if self.transport is None:
-            msg = "Connection was closed"
-            raise btmgmt_socket.BluetoothSocketError(msg)
-        # Write directly to the socket to work around kernel ABI inconsistency
-        # where sendto() may return 0 on certain systems (e.g., Odroid M1 with kernel 6.12.43-haos)
-        # even though data was successfully sent. Using transport.write() can cause
-        # infinite retries in asyncio's transport layer.
+        # Use sock.send and ignore its return value: on some kernels (e.g. Odroid
+        # M1 with 6.12.43-haos) sendto() returns 0 even though the data was sent.
         # See: https://github.com/Bluetooth-Devices/habluetooth/pull/303
         # See: https://github.com/home-assistant/core/issues/152204
         data = b"".join(frame.octets for frame in pkt_objs if frame)
@@ -201,12 +286,6 @@ class BluetoothMGMTProtocol(asyncio.Protocol):
     def _timeout_future(self, future: asyncio.Future[btmgmt_protocol.Response]) -> None:
         if future and not future.done():
             future.set_exception(asyncio.TimeoutError("Timeout waiting for response"))
-
-    def connection_lost(self, exc: Exception | None) -> None:
-        """Handle connection lost."""
-        if exc:
-            _LOGGER.warning("Bluetooth management socket connection lost: %s", exc)
-        self.transport = None
 
 
 class MGMTBluetoothCtl:
@@ -275,39 +354,21 @@ class MGMTBluetoothCtl:
 
     async def close(self) -> None:
         """Close the management interface."""
-        if self.protocol and self.protocol.transport:
-            self.protocol.transport.close()
+        if self.protocol:
+            self.protocol.close()
             self.protocol = None
-        btmgmt_socket.close(self.sock)
+        self.sock = None
 
     async def setup(self) -> None:
         """Set up management interface."""
         sock = btmgmt_socket.open()
-        self.sock = sock
-        loop = asyncio.get_running_loop()
-        connection_made_future: asyncio.Future[None] = loop.create_future()
         try:
-            async with asyncio_timeout(5):
-                # _create_connection_transport accessed directly to avoid SOCK_STREAM check
-                # see https://bugs.python.org/issue38285
-                _, protocol = await loop._create_connection_transport(  # type: ignore[attr-defined]  # noqa: SLF001
-                    sock,
-                    lambda: BluetoothMGMTProtocol(
-                        self.timeout, connection_made_future, sock
-                    ),
-                    None,
-                    None,
-                )
-                await connection_made_future
-        except asyncio.TimeoutError:
+            protocol = BluetoothMGMTProtocol(self.timeout, sock)
+            protocol.start_reading()
+        except BaseException:
             btmgmt_socket.close(sock)
             raise
-        if not isinstance(protocol, BluetoothMGMTProtocol):
-            msg = (
-                "Unexpected protocol type from connection transport: "
-                f"{type(protocol).__name__}"
-            )
-            raise TypeError(msg)
+        self.sock = sock
         self.protocol = protocol
         await self._find_controller()
 
