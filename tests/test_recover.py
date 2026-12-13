@@ -206,9 +206,20 @@ def test_require_hci_name_raises_before_discovery() -> None:
 @pytest.mark.asyncio
 async def test_get_powered(adapter: MGMTBluetoothCtl) -> None:
     response = MagicMock()
+    response.event_frame.status.value = 0x00
     response.cmd_response_frame.current_settings.get.return_value = True
     cast("AsyncMock", adapter.protocol).send.return_value = response
     assert await adapter.get_powered() is True
+
+
+@pytest.mark.asyncio
+async def test_get_powered_error_status(adapter: MGMTBluetoothCtl) -> None:
+    # An error reply has no response frame; the state is unknown.
+    response = MagicMock()
+    response.event_frame.status.value = 0x11  # InvalidIndex
+    response.cmd_response_frame = None
+    cast("AsyncMock", adapter.protocol).send.return_value = response
+    assert await adapter.get_powered() is None
 
 
 @pytest.mark.asyncio
@@ -294,6 +305,7 @@ async def test_find_controller_match_by_mac_via_controller_info() -> None:
     setattr(idx_response.cmd_response_frame, "controller_index[i]", [5])
 
     info_response = MagicMock()
+    info_response.event_frame.status.value = 0x00
     info_response.cmd_response_frame.address = "aa:bb:cc:dd:ee:ff"
 
     cast("AsyncMock", ctl.protocol).send = AsyncMock(
@@ -307,6 +319,31 @@ async def test_find_controller_match_by_mac_via_controller_info() -> None:
 
 
 @pytest.mark.asyncio
+async def test_find_controller_skips_controller_info_error() -> None:
+    ctl = _ctl()
+    idx_response = MagicMock()
+    idx_response.event_frame.status.value = 0x00
+    idx_response.cmd_response_frame.num_controllers = 2
+    setattr(idx_response.cmd_response_frame, "controller_index[i]", [3, 5])
+
+    # Controller 3 went away after the index list was read.
+    gone = MagicMock()
+    gone.event_frame.status.value = 0x11  # InvalidIndex
+    gone.cmd_response_frame = None
+    info_response = MagicMock()
+    info_response.event_frame.status.value = 0x00
+    info_response.cmd_response_frame.address = "aa:bb:cc:dd:ee:ff"
+
+    cast("AsyncMock", ctl.protocol).send = AsyncMock(
+        side_effect=[idx_response, gone, info_response]
+    )
+    with patch.object(recover, "get_adapters_from_hci", return_value={}):
+        await ctl._find_controller()
+    assert ctl.idx == 5
+    assert 3 not in ctl.presented_list
+
+
+@pytest.mark.asyncio
 async def test_find_controller_fallback_by_hci_number() -> None:
     ctl = _ctl()
     idx_response = MagicMock()
@@ -315,6 +352,7 @@ async def test_find_controller_fallback_by_hci_number() -> None:
     setattr(idx_response.cmd_response_frame, "controller_index[i]", [0])
 
     info_response = MagicMock()
+    info_response.event_frame.status.value = 0x00
     # MAC differs from expected, so it falls back to matching by hci number 0.
     info_response.cmd_response_frame.address = "99:99:99:99:99:99"
 
@@ -382,6 +420,7 @@ async def test_find_controller_no_fallback_when_hci_number_absent() -> None:
     setattr(idx_response.cmd_response_frame, "controller_index[i]", [5])
 
     info_response = MagicMock()
+    info_response.event_frame.status.value = 0x00
     # MAC differs and the only presented controller is index 5, while the
     # expected hci name resolves to index 0 — so the hci-number fallback misses.
     info_response.cmd_response_frame.address = "99:99:99:99:99:99"
@@ -1299,11 +1338,38 @@ async def test_protocol_data_received_resolves_future() -> None:
     loop = asyncio.get_running_loop()
     proto.future = loop.create_future()
     response = MagicMock()
-    response.cmd_response_frame = MagicMock()
     proto._opcode = response.event_frame.command_opcode
     with patch.object(recover.btmgmt_protocol, "reader", return_value=response):
         proto.data_received(b"payload")
     assert proto.future.result() is response
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("event_code", "status"),
+    [(0x0002, 0x0A), (0x0001, 0x11)],
+    ids=["command_status_busy", "command_complete_invalid_index"],
+)
+async def test_protocol_data_received_resolves_error_replies(
+    event_code: int, status: int
+) -> None:
+    # Error replies carry no response frame but must still resolve the
+    # waiting command with their status instead of leaving it to time out.
+    proto = _make_protocol()
+    proto.future = asyncio.get_running_loop().create_future()
+    proto._opcode = recover.btmgmt_protocol.Commands.SetPowered
+    reply = struct.pack(
+        "<HHHHB",
+        event_code,
+        0,
+        3,
+        recover.btmgmt_protocol.Commands.SetPowered.value,
+        status,
+    )
+    proto.data_received(reply)
+    response = proto.future.result()
+    assert response.cmd_response_frame is None
+    assert response.event_frame.status.value == status
 
 
 @pytest.mark.asyncio
