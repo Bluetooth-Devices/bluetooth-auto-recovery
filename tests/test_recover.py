@@ -5,6 +5,10 @@ from __future__ import annotations
 import asyncio
 import errno
 import logging
+import os
+from pathlib import Path
+import subprocess
+import sys
 import time
 from typing import cast
 from unittest.mock import AsyncMock, MagicMock, call, patch
@@ -28,6 +32,42 @@ from .conftest import adapter_cm, make_send_response
 # ---------------------------------------------------------------------------
 # Pure helpers
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="pyric needs fcntl, POSIX only")
+def test_rfkill_module_imports() -> None:
+    # Real pyric, not a mock: "from pyric.utils import rfkill" fails because
+    # pyric.utils sets __name__ = "utils", which left rfkill (and ioctl) as None.
+    assert recover.rfkill is not None
+    assert callable(recover.rfkill.rfkill_list)
+    assert recover.rfkill.dpath
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="fcntl is POSIX only")
+def test_ioctl_imports() -> None:
+    assert callable(recover.ioctl)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="pyric and fcntl are POSIX only")
+def test_rfkill_and_ioctl_import_in_fresh_interpreter() -> None:
+    # A fresh interpreter, so nothing already imported can make a broken
+    # "from pyric.utils import rfkill" succeed by accident.
+    src = Path(recover.__file__).resolve().parents[1]
+    code = (
+        "from bluetooth_auto_recovery import recover; "
+        "assert recover.rfkill is not None, 'rfkill'; "
+        "assert callable(recover.rfkill.rfkill_list), 'rfkill_list'; "
+        "assert callable(recover.ioctl), 'ioctl'"
+    )
+    env = {**os.environ, "PYTHONPATH": str(src)}
+    result = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 @pytest.mark.parametrize(

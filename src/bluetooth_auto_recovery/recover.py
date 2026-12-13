@@ -16,10 +16,15 @@ import struct
 
 try:
     from fcntl import ioctl
-
-    from pyric.utils import rfkill
-except ImportError:  # pragma: no cover - platform without pyric/fcntl
+except ImportError:  # pragma: no cover - platform without fcntl
     ioctl = None  # type: ignore[assignment]
+
+try:
+    # pyric.utils sets __name__ = "utils", so "from pyric.utils import rfkill"
+    # raises ModuleNotFoundError; import the submodule by its full path and keep
+    # ruff's PLR0402 autofix from rewriting it back.
+    import pyric.utils.rfkill as rfkill  # noqa: PLR0402
+except ImportError:  # pragma: no cover - platform without pyric
     rfkill = None
 
 from typing import TYPE_CHECKING, Any, cast
