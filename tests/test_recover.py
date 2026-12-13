@@ -257,6 +257,17 @@ async def test_wait_for_power_state_times_out(adapter: MGMTBluetoothCtl) -> None
         assert await adapter.wait_for_power_state(True, 0.05) is False
 
 
+@pytest.mark.asyncio
+async def test_wait_for_power_state_stops_when_state_unreadable(
+    adapter: MGMTBluetoothCtl,
+) -> None:
+    # An error reply returns at once; polling a gone adapter again won't help.
+    get_powered = AsyncMock(return_value=None)
+    with patch.object(adapter, "get_powered", get_powered):
+        assert await adapter.wait_for_power_state(True, 1) is None
+    get_powered.assert_awaited_once()
+
+
 # ---------------------------------------------------------------------------
 # MGMTBluetoothCtl._find_controller
 # ---------------------------------------------------------------------------
@@ -319,7 +330,9 @@ async def test_find_controller_match_by_mac_via_controller_info() -> None:
 
 
 @pytest.mark.asyncio
-async def test_find_controller_skips_controller_info_error() -> None:
+async def test_find_controller_skips_controller_info_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     ctl = _ctl()
     idx_response = MagicMock()
     idx_response.event_frame.status.value = 0x00
@@ -337,10 +350,14 @@ async def test_find_controller_skips_controller_info_error() -> None:
     cast("AsyncMock", ctl.protocol).send = AsyncMock(
         side_effect=[idx_response, gone, info_response]
     )
-    with patch.object(recover, "get_adapters_from_hci", return_value={}):
+    with (
+        caplog.at_level(logging.DEBUG, logger=recover.__name__),
+        patch.object(recover, "get_adapters_from_hci", return_value={}),
+    ):
         await ctl._find_controller()
     assert ctl.idx == 5
     assert 3 not in ctl.presented_list
+    assert "Skipping controller idx 3" in caplog.text
 
 
 @pytest.mark.asyncio

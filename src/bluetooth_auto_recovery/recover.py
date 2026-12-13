@@ -449,6 +449,9 @@ class MGMTBluetoothCtl:
             _LOGGER.debug("controller idx %s: %s", idx, hci_info)
             if not _succeeded(hci_info):
                 # The controller may have gone away since the index list.
+                _LOGGER.debug(
+                    "Skipping controller idx %s: %s", idx, hci_info.event_frame.status
+                )
                 continue
             response = hci_info.cmd_response_frame
             mac: str = response.address.upper()
@@ -514,7 +517,9 @@ class MGMTBluetoothCtl:
             async with asyncio_timeout(timeout):
                 while True:
                     current_state = await self.get_powered()
-                    if current_state == new_state:
+                    # None means the state could not be read (e.g. the adapter
+                    # is gone); polling again will not help.
+                    if current_state is None or current_state == new_state:
                         return current_state
                     await asyncio.sleep(0.1)
         except asyncio.TimeoutError:
