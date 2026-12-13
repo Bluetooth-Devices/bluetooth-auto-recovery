@@ -1277,13 +1277,13 @@ async def test_protocol_read_ready_skips_malformed_replies(
     long = _REPLY + b"extra"
     proto = _reading_protocol(short, long, BlockingIOError())
     with (
-        caplog.at_level(logging.DEBUG, logger=recover.__name__),
+        caplog.at_level(logging.WARNING, logger=recover.__name__),
         patch.object(proto, "data_received") as data_received,
     ):
         proto._read_ready()
     data_received.assert_not_called()
     assert proto.connected
-    assert caplog.text.count("Ignoring malformed mgmt message") == 2
+    assert caplog.text.count("Ignoring malformed Bluetooth management reply") == 2
 
 
 @pytest.mark.asyncio
@@ -1302,6 +1302,39 @@ async def test_protocol_read_ready_fails_fast_when_processing_raises() -> None:
     mock_close.assert_called_once_with(proto.sock)
     with pytest.raises(recover.btmgmt_socket.BluetoothSocketError):
         future.result()
+
+
+@pytest.mark.asyncio
+async def test_protocol_close_fails_waiting_command() -> None:
+    proto = _reading_protocol()
+    future = proto.future
+    assert future is not None
+    with patch.object(recover.btmgmt_socket, "close"):
+        assert proto.close() is True
+    # An explicit close fails the waiting command now instead of timing out.
+    with pytest.raises(recover.btmgmt_socket.BluetoothSocketError):
+        future.result()
+
+
+@pytest.mark.asyncio
+async def test_protocol_close_closes_socket_when_remove_reader_raises() -> None:
+    proto = _reading_protocol()
+    cast("MagicMock", proto.loop).remove_reader.side_effect = RuntimeError("closed")
+    with (
+        patch.object(recover.btmgmt_socket, "close") as mock_close,
+        pytest.raises(RuntimeError, match="closed"),
+    ):
+        proto.close()
+    mock_close.assert_called_once_with(proto.sock)
+    assert not proto.connected
+
+
+@pytest.mark.asyncio
+async def test_protocol_eof_is_logged(caplog: pytest.LogCaptureFixture) -> None:
+    proto = _reading_protocol(0)
+    with patch.object(recover.btmgmt_socket, "close"):
+        proto._read_ready()
+    assert "socket closed by the kernel" in caplog.text
 
 
 @pytest.mark.asyncio

@@ -210,7 +210,11 @@ class BluetoothMGMTProtocol:
             ):
                 continue
             if size != _HEADER_SIZE + (view[4] | view[5] << 8):
-                _LOGGER.debug("Ignoring malformed mgmt message of %s bytes", size)
+                # Almost certainly the reply the waiting command needs.
+                _LOGGER.warning(
+                    "Ignoring malformed Bluetooth management reply of %s bytes",
+                    size,
+                )
                 continue
             try:
                 self.data_received(bytes(view[:size]))
@@ -220,24 +224,29 @@ class BluetoothMGMTProtocol:
                 return
 
     def _fail(self, exc: Exception | None) -> None:
-        """Close the socket, then report the loss once."""
-        if not self.close():
+        """Report the lost socket, then close it."""
+        if not self.connected:
             return
         if exc:
             _LOGGER.warning("Bluetooth management socket connection lost: %s", exc)
-        # A command waiting for its reply fails now instead of timing out.
-        if self.future and not self.future.done():
-            self.future.set_exception(
-                btmgmt_socket.BluetoothSocketError(_CONNECTION_CLOSED)
-            )
+        else:
+            _LOGGER.warning("Bluetooth management socket closed by the kernel")
+        self.close()
 
     def close(self) -> bool:
         """Stop reading and close the socket; return False if already closed."""
         if not self.connected:
             return False
         self.connected = False
-        self.loop.remove_reader(self._fd)
-        btmgmt_socket.close(self.sock)
+        try:
+            self.loop.remove_reader(self._fd)
+        finally:
+            btmgmt_socket.close(self.sock)
+            # A command waiting for its reply fails now instead of timing out.
+            if self.future and not self.future.done():
+                self.future.set_exception(
+                    btmgmt_socket.BluetoothSocketError(_CONNECTION_CLOSED)
+                )
         return True
 
     def data_received(self, data: bytes) -> None:
