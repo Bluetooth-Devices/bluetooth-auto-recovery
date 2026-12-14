@@ -54,7 +54,7 @@ docs = [
 
 [tool.poetry.group.dev.dependencies]
 pytest = "^9.2"
-pytest-asyncio = ">=1.4.0"
+pytest-asyncio = ">=1.5.0"
 pytest-cov = "^7.1"
 
 [tool.semantic_release]
