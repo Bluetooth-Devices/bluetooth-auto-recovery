@@ -125,19 +125,19 @@ docs = ["Sphinx (>=8.1.3,<9)", "myst-parser (>=4.0.1,<4.1)", "sphinx-rtd-theme (
 
 [[package]]
 name = "btsocket"
-version = "0.3.0"
+version = "0.3.1"
 description = "Python library for BlueZ Bluetooth Management API"
 optional = false
 python-versions = "*"
 groups = ["main"]
 files = [
-    {file = "btsocket-0.3.0-py2.py3-none-any.whl", hash = "sha256:949821c1b580a88e73804ad610f5173d6ae258e7b4e389da4f94d614344f1a9c"},
-    {file = "btsocket-0.3.0.tar.gz", hash = "sha256:7ea495de0ff883f0d9f8eea59c72ca7fed492994df668fe476b84d814a147a0d"},
+    {file = "btsocket-0.3.1-py2.py3-none-any.whl", hash = "sha256:77d51729e5f40eb063321df55cc6d67faaa98ce511f28cf96d49a7df4637ed2b"},
+    {file = "btsocket-0.3.1.tar.gz", hash = "sha256:d2ef2c24eea2488136162aa2935f2e421dd4b65dcb2d22fc34c46a2ad445a5c2"},
 ]
 
 [package.extras]
-dev = ["bumpversion", "coverage", "pycodestyle", "pygments", "sphinx", "sphinx-rtd-theme", "twine"]
-docs = ["pygments", "sphinx", "sphinx-rtd-theme"]
+dev = ["bumpversion", "coverage", "pycodestyle", "pygments", "sphinx", "sphinx_rtd_theme", "twine"]
+docs = ["pygments", "sphinx", "sphinx_rtd_theme"]
 rel = ["bumpversion", "twine"]
 test = ["coverage", "pycodestyle"]
 
@@ -1612,4 +1612,4 @@ docs = ["Sphinx", "myst-parser", "sphinx-rtd-theme"]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.10,<3.15"
-content-hash = "bcd6039f81bfe2806ee6d3940fc8220747765138e3a7acbc79e6cf557dd4447e"
+content-hash = "9ed3f21601a683e06cbe579c9b8d90b544cf3f2a7f4848cb14e3f67209f8716b"
